@@ -16,7 +16,7 @@ struct GameConfig {
     width: usize,
     height: usize,
     cell_size: f32,
-    initial_dencity: f64,
+    initial_density: f64,
     update_interval_millis: u64,
 }
 
@@ -38,8 +38,8 @@ struct ResetButton;
 
 fn spawn_grid(commands: &mut Commands, config: &Res<GameConfig>) {
     let offset = Vec3::new(
-        -1.0 * (config.window_width() - config.cell_size) / 2.0,
-        -1.0 * (config.window_height() - config.cell_size) / 2.0,
+        -(config.window_width() - config.cell_size) / 2.0,
+        -(config.window_height() - config.cell_size) / 2.0,
         0.0,
     );
 
@@ -63,7 +63,7 @@ fn spawn_grid(commands: &mut Commands, config: &Res<GameConfig>) {
                     transform: Transform::from_translation(position),
                     ..Default::default()
                 },
-                GridCell::new(x, y, rng.gen_bool(config.initial_dencity)),
+                GridCell::new(x, y, rng.gen_bool(config.initial_density)),
             ));
         }
     }
@@ -83,50 +83,37 @@ fn reset_game(
             spawn_grid(&mut commands, &config);
         }
     }
-    // let mut rng = rand::thread_rng();
-
-    // for mut cell in query.iter_mut() {
-    //     cell.is_alive = rng.gen_bool(config.initial_dencity);
-    // }
 }
 
 fn update_grid_cell(
-    // mut commands: Commands,
     mut query: Query<&mut GridCell>,
     time: Res<Time>,
     mut timer: ResMut<GridUpdateTimer>,
     config: Res<GameConfig>,
 ) {
     if timer.0.tick(time.delta()).just_finished() {
-        let mut next_generation_state: Vec<bool> = Vec::new();
-
+        let mut alive = vec![false; config.width * config.height];
         for cell in query.iter() {
-            let mut number_of_neighbor_alive = 0;
+            alive[cell.y * config.width + cell.x] = cell.is_alive;
+        }
 
-            for dy in -1..=1 {
-                for dx in -1..=1 {
+        for mut cell in query.iter_mut() {
+            let mut neighbors = 0;
+            for dy in [config.height - 1, 0, 1] {
+                for dx in [config.width - 1, 0, 1] {
                     if (dx, dy) == (0, 0) {
                         continue;
                     }
-
-                    let nx = (cell.x as isize + dx).rem_euclid(config.width as isize) as usize;
-                    let ny = (cell.y as isize + dy).rem_euclid(config.height as isize) as usize;
-
-                    if query.iter().nth(ny * config.width + nx).unwrap().is_alive {
-                        number_of_neighbor_alive += 1;
-                    }
+                    let nx = (cell.x + dx) % config.width;
+                    let ny = (cell.y + dy) % config.height;
+                    neighbors += alive[ny * config.width + nx] as u32;
                 }
             }
 
-            match (cell.is_alive, number_of_neighbor_alive) {
-                (true, 2) | (true, 3) => next_generation_state.push(true),
-                (false, 3) => next_generation_state.push(true),
-                _ => next_generation_state.push(false),
+            let next = matches!((cell.is_alive, neighbors), (true, 2 | 3) | (false, 3));
+            if cell.is_alive != next {
+                cell.is_alive = next;
             }
-        }
-
-        for (i, mut cell) in query.iter_mut().enumerate() {
-            cell.is_alive = next_generation_state[i];
         }
     }
 }
@@ -188,7 +175,7 @@ fn main() {
         width: 50,
         height: 50,
         cell_size: 10.0,
-        initial_dencity: 0.3,
+        initial_density: 0.3,
         update_interval_millis: 100,
     };
 
@@ -202,13 +189,79 @@ fn main() {
             ..Default::default()
         }))
         .insert_resource(game_config)
-        .insert_resource(GridUpdateTimer {
-            0: Timer::new(
-                Duration::from_millis(game_config.update_interval_millis),
-                TimerMode::Repeating,
-            ),
-        })
+        .insert_resource(GridUpdateTimer(Timer::new(
+            Duration::from_millis(game_config.update_interval_millis),
+            TimerMode::Repeating,
+        )))
         .add_systems(Startup, (setup, setup_ui))
-        .add_systems(Update, (update_grid_cell, update_grid_visuals, reset_game))
+        .add_systems(
+            Update,
+            (reset_game, update_grid_cell, update_grid_visuals).chain(),
+        )
         .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 指定したセルだけを生存させ、1世代進めた後の生存セルを返す
+    fn run(w: usize, h: usize, live: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut app = App::new();
+        app.insert_resource(GameConfig {
+            width: w,
+            height: h,
+            cell_size: 10.0,
+            initial_density: 0.0,
+            update_interval_millis: 100,
+        })
+        .insert_resource(GridUpdateTimer(Timer::new(
+            Duration::from_millis(100),
+            TimerMode::Repeating,
+        )))
+        .init_resource::<Time>()
+        .add_systems(Startup, |mut c: Commands, cfg: Res<GameConfig>| {
+            spawn_grid(&mut c, &cfg)
+        })
+        .add_systems(Update, update_grid_cell);
+        app.update();
+        let live = live.to_vec();
+        let world = app.world_mut();
+        let mut q = world.query::<&mut GridCell>();
+        for mut c in q.iter_mut(world) {
+            c.is_alive = live.contains(&(c.x, c.y));
+        }
+        world
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(100));
+        app.update();
+        let world = app.world_mut();
+        let mut v: Vec<_> = q
+            .iter(world)
+            .filter(|c| c.is_alive)
+            .map(|c| (c.x, c.y))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn blinker_square() {
+        assert_eq!(
+            run(50, 50, &[(10, 20), (10, 21), (10, 22)]),
+            vec![(9, 21), (10, 21), (11, 21)]
+        );
+    }
+
+    #[test]
+    fn block_square() {
+        let b = [(10, 20), (10, 21), (11, 20), (11, 21)];
+        assert_eq!(run(50, 50, &b), b.to_vec());
+    }
+
+    #[test]
+    fn block_rect() {
+        let b = [(10, 20), (10, 21), (11, 20), (11, 21)];
+        assert_eq!(run(60, 50, &b), b.to_vec());
+    }
 }
